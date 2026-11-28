@@ -188,7 +188,15 @@ async def test_api_ecoal_views(hass: HomeAssistant, hass_client_no_auth, mock_fu
     assert await resp.json() == {"success": True}
     mock_coordinator.async_set_legionella_date.assert_awaited_with("2026-11-03T18:30:00")
 
-    # 6. Test error cases
+    # 6. Test GET /ecoal_ui/index.html
+    resp = await client.get("/ecoal_ui/index.html")
+    assert resp.status == 200
+    assert resp.content_type == "text/html"
+    assert "no-cache" in resp.headers.get("Cache-Control", "")
+    html = await resp.text()
+    assert "bundle.js?v=" in html
+
+    # 7. Test error cases
     resp = await client.get("/api/ecoal/com")
     assert resp.status == 400
 

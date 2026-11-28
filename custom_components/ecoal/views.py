@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import logging
-import os
+from pathlib import Path
 import re
 import time
 
@@ -257,10 +257,10 @@ class EcoalIndexView(HomeAssistantView):
         return await self._serve(request)
 
     async def _serve(self, request: web.Request) -> web.Response:
-        index_path = os.path.join(os.path.dirname(__file__), "www", "index.html")
+        hass: HomeAssistant = request.app["hass"]
+        index_path = Path(__file__).parent / "www" / "index.html"
         try:
-            with open(index_path, "r", encoding="utf-8") as f:
-                content = f.read()
+            content = await hass.async_add_executor_job(index_path.read_text, "utf-8")
         except OSError:
             return web.Response(status=404, text="index.html not found")
 
@@ -285,7 +285,7 @@ async def async_setup_views(hass: HomeAssistant) -> None:
         return
     hass.data[VIEWS_REGISTERED] = True
 
-    www_dir = os.path.join(os.path.dirname(__file__), "www")
+    www_dir = str(Path(__file__).parent / "www")
     if hasattr(hass, "http") and hass.http is not None:
         try:
             await hass.http.async_register_static_paths([
