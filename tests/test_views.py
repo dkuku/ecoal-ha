@@ -28,10 +28,17 @@ def mock_furnace_server():
 
 
 @pytest.mark.asyncio
-async def test_api_ecoal_views(hass: HomeAssistant, hass_client_no_auth, mock_furnace_server) -> None:
-    """Test eCoal com proxy, status, and control endpoints."""
-    # Setup HTTP component
+async def test_api_ecoal_views(
+    hass: HomeAssistant,
+    hass_client,
+    hass_client_no_auth,
+    hass_ws_client,
+    mock_furnace_server,
+) -> None:
+    """Test eCoal HTTP auth, com proxy, status, control, and WebSocket endpoints."""
+    # Setup HTTP & WebSocket components
     await async_setup_component(hass, "http", {})
+    await async_setup_component(hass, "websocket_api", {})
 
     host, port = mock_furnace_server.server_address
 
@@ -58,7 +65,14 @@ async def test_api_ecoal_views(hass: HomeAssistant, hass_client_no_auth, mock_fu
     hass.data[DOMAIN]["test_entry_id"] = mock_coordinator
 
     await async_setup_views(hass)
-    client = await hass_client_no_auth()
+
+    # 0. Verify unauthenticated requests to API endpoints are rejected with 401
+    unauth_client = await hass_client_no_auth()
+    assert (await unauth_client.get("/api/ecoal/status")).status == 401
+    assert (await unauth_client.get("/api/ecoal/com?com=02010006000000006103")).status == 401
+    assert (await unauth_client.post("/api/ecoal/control", json={"action": "extinguish"})).status == 401
+
+    client = await hass_client()
 
     # 1. Test GET /api/ecoal/com?com=<HEX>
     resp = await client.get("/api/ecoal/com?com=02010006000000006103")
@@ -202,3 +216,20 @@ async def test_api_ecoal_views(hass: HomeAssistant, hass_client_no_auth, mock_fu
 
     resp = await client.post("/api/ecoal/control", json={"action": "invalid_action"})
     assert resp.status == 400
+
+    # 8. Test WebSocket API commands
+    ws_client = await hass_ws_client(hass)
+    await ws_client.send_json({"id": 1, "type": "ecoal/status"})
+    msg = await ws_client.receive_json()
+    assert msg["success"] is True
+    assert msg["result"]["boiler_temp"] == 58.7
+
+    await ws_client.send_json({"id": 2, "type": "ecoal/com", "com": "02010006000000006103"})
+    msg = await ws_client.receive_json()
+    assert msg["success"] is True
+    assert msg["result"]["response"].startswith("[")
+
+    await ws_client.send_json({"id": 3, "type": "ecoal/control", "action": "set_boiler_temp", "value": 60})
+    msg = await ws_client.receive_json()
+    assert msg["success"] is True
+    mock_client.set_target_boiler_temp.assert_awaited_with(60)

@@ -3,7 +3,8 @@
  * Responsive, dark-mode first, with glassmorphism and animated hydraulic schematics.
  */
 
-:root {
+:root,
+:host {
   --bg-primary: #0f172a;
   --bg-secondary: #1e293b;
   --bg-card: rgba(30, 41, 59, 0.7);
@@ -38,7 +39,8 @@
   padding: 0;
 }
 
-body {
+body,
+:host {
   font-family: var(--font-family);
   background-color: var(--bg-primary);
   color: var(--text-primary);
@@ -47,6 +49,12 @@ body {
   flex-direction: column;
   line-height: 1.5;
   -webkit-font-smoothing: antialiased;
+}
+
+:host {
+  min-height: 100%;
+  height: 100%;
+  overflow-y: auto;
 }
 
 /* Header & Top Bar */

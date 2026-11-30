@@ -85,6 +85,7 @@ class EcoalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._last_heating_ts: float | None = None
         self._last_boiler_temp: float | None = None
         self._exhaust_heating_samples: list[float] = []
+        self._extinguish_pending_cooldown: bool = False
 
     async def async_refresh_extended_params(self) -> None:
         """Read extended furnace configuration parameters."""
@@ -407,23 +408,26 @@ class EcoalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         status["cleaning_required"] = self._maintenance_data["cleaning_required"]
         status["cleaning_warning_reason"] = self._maintenance_data["cleaning_warning_reason"]
 
-        # 2. Cool-down pump cutoff protection when in Manual mode / Extinguished:
-        if status.get("auto_mode") is False:
-            if isinstance(b_temp, (int, float)) and b_temp < 40.0:
+        # 2. Cool-down pump cutoff protection after safe extinguish sequence:
+        if self._extinguish_pending_cooldown:
+            if status.get("auto_mode") is True:
+                self._extinguish_pending_cooldown = False
+            elif status.get("auto_mode") is False and isinstance(b_temp, (int, float)) and b_temp < 40.0:
                 if status.get("ch_pump") is True:
                     _LOGGER.info(
-                        "Boiler in manual mode cooled to %s°C (< 40°C). Automatically cutting off CH pump.",
+                        "Extinguished boiler cooled to %s°C (< 40°C). Automatically cutting off CH pump.",
                         b_temp,
                     )
                     await self.client.set_switch(0x0D, False)
                     status["ch_pump"] = False
                 if status.get("dhw_pump") is True:
                     _LOGGER.info(
-                        "Boiler in manual mode cooled to %s°C (< 40°C). Automatically cutting off DHW pump.",
+                        "Extinguished boiler cooled to %s°C (< 40°C). Automatically cutting off DHW pump.",
                         b_temp,
                     )
                     await self.client.set_switch(0x0E, False)
                     status["dhw_pump"] = False
+                self._extinguish_pending_cooldown = False
 
         return status
 
@@ -447,16 +451,24 @@ class EcoalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if self._legionella_state.get("active"):
             return True
 
-        saved_co = None
-        saved_dhw = None
-        if self.data:
-            saved_co = self.data.get("target_boiler_temp")
-            saved_dhw = self.data.get("target_dhw_temp")
+        # Read current target temperatures directly from the controller before changing them
+        current_status = await self.client.get_status()
+        saved_co = (
+            current_status.get("target_boiler_temp")
+            if current_status is not None
+            else None
+        )
+        saved_dhw = (
+            current_status.get("target_dhw_temp")
+            if current_status is not None
+            else None
+        )
 
-        if saved_co is None:
-            saved_co = 53
-        if saved_dhw is None:
-            saved_dhw = 50
+        if saved_co is None or saved_dhw is None:
+            _LOGGER.error(
+                "Cannot start anti-legionella cycle: failed to read current target temperatures from controller"
+            )
+            return False
 
         # Set higher temperatures: boiler 65°C, DHW 60°C
         ok_co = await self.client.set_target_boiler_temp(target_co)
@@ -471,7 +483,7 @@ class EcoalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return False
 
         # If furnace in manual mode, turn on auto mode
-        if self.data and self.data.get("auto_mode") is False:
+        if current_status.get("auto_mode") is False:
             await self.client.set_auto_mode(True)
 
         holding_sec = max(60, int(duration_mins * 60))
@@ -686,7 +698,10 @@ class EcoalCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if isinstance(b_temp, (int, float)) and b_temp < 40.0:
             await self.client.set_switch(0x0D, False)  # OUT_POMPA_CO
             await self.client.set_switch(0x0E, False)  # OUT_POMPA_CWU
-        # If boiler is >= 40.0°C, CH pump stays running to safely absorb heat,
-        # and will automatically be cut off in _async_update_data once it drops below 40°C.
+            self._extinguish_pending_cooldown = False
+        else:
+            # Boiler is >= 40.0°C (or unknown): CH pump stays running to safely absorb heat,
+            # and will automatically be cut off in _async_update_data once it drops below 40°C.
+            self._extinguish_pending_cooldown = True
         await self.async_request_refresh()
         return ok

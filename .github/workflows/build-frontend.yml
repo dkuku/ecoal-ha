@@ -1,0 +1,41 @@
+name: Build Frontend
+
+on:
+  push:
+    branches: [main, master]
+    paths:
+      - "frontend/**"
+      - "custom_components/ecoal/www/adapter.js"
+      - "custom_components/ecoal/www/params.js"
+      - "custom_components/ecoal/www/protocol.js"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build Svelte frontend bundle
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+
+      - name: Install dependencies and build
+        working-directory: frontend
+        run: |
+          bun install --frozen-lockfile
+          bun run build
+
+      - name: Commit built bundle if changed
+        run: |
+          if [ -n "$(git status --porcelain custom_components/ecoal/www/bundle.js custom_components/ecoal/www/bundle.css)" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add custom_components/ecoal/www/bundle.js custom_components/ecoal/www/bundle.css
+            git commit -m "chore(ui): rebuild frontend bundle"
+            git push
+          else
+            echo "No bundle changes."
+          fi

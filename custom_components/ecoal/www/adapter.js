@@ -36,6 +36,59 @@ export class BaseTransportAdapter {
 }
 
 /**
+ * WebSocket Transport: Communicates with Home Assistant via authenticated hass.callWS()
+ */
+export class WebSocketTransportAdapter extends BaseTransportAdapter {
+  constructor(hass) {
+    super();
+    this.name = "ws";
+    this.hass = hass;
+  }
+
+  setHass(hass) {
+    this.hass = hass;
+  }
+
+  async sendHexCmd(hexCmd) {
+    if (!this.hass) {
+      throw new Error("Home Assistant WebSocket connection not available");
+    }
+    const result = await this.hass.callWS({
+      type: "ecoal/com",
+      com: hexCmd,
+    });
+    const text = result?.response || "";
+    const start = text.indexOf("[");
+    const end = text.lastIndexOf("]");
+    if (start === -1 || end === -1) {
+      throw new Error(`Invalid response format from server: ${text}`);
+    }
+    return text
+      .slice(start + 1, end)
+      .split(",")
+      .map((v) => parseInt(v.trim(), 10));
+  }
+
+  async getStatus() {
+    if (!this.hass) {
+      throw new Error("Home Assistant WebSocket connection not available");
+    }
+    return await this.hass.callWS({ type: "ecoal/status" });
+  }
+
+  async control(payload) {
+    if (!this.hass) {
+      throw new Error("Home Assistant WebSocket connection not available");
+    }
+    const result = await this.hass.callWS({
+      type: "ecoal/control",
+      ...payload,
+    });
+    return Boolean(result?.success);
+  }
+}
+
+/**
  * HTTP Transport: Communicates via GET /?com=<HEX> or /api/ecoal/com?com=<HEX>
  */
 export class HttpTransportAdapter extends BaseTransportAdapter {
@@ -306,8 +359,47 @@ export class EcoalClient {
     this.adapter = adapter;
   }
 
+  async _sendControl(payload) {
+    if (this.adapter && this.adapter.name === "ws") {
+      try {
+        return await this.adapter.control(payload);
+      } catch (_) {
+        return false;
+      }
+    }
+    if (this.adapter && this.adapter.name === "http" && this.adapter.baseUrl.includes("/api/ecoal")) {
+      try {
+        const resp = await fetch(`${this.adapter.baseUrl}/control`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        return resp.ok;
+      } catch (_) {
+        return false;
+      }
+    }
+    return null;
+  }
+
   async getStatus() {
-    // If connected via Home Assistant proxy, try fast JSON status first
+    // If connected via Home Assistant WebSocket, use authenticated websocket_api
+    if (this.adapter && this.adapter.name === "ws") {
+      try {
+        const data = await this.adapter.getStatus();
+        if (data && data.boiler_temp !== undefined) {
+          return {
+            ...data,
+            feeder_runtime_min: data.feeder_runtime || 0,
+            feeder_runtime_sec: Math.round((data.feeder_runtime || 0) * 60),
+          };
+        }
+      } catch (err) {
+        console.warn("WebSocket status failed, falling back to raw binary frame:", err);
+      }
+    }
+
+    // If connected via Home Assistant HTTP proxy, try fast JSON status first
     if (this.adapter && this.adapter.name === "http" && this.adapter.baseUrl.includes("/api/ecoal")) {
       try {
         const resp = await fetch(`${this.adapter.baseUrl}/status`, {
@@ -361,32 +453,16 @@ export class EcoalClient {
   }
 
   async setRoomDayTemp(temp) {
-    if (this.adapter && this.adapter.name === "http" && this.adapter.baseUrl.includes("/api/ecoal")) {
-      try {
-        const resp = await fetch(`${this.adapter.baseUrl}/control`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ action: "set_room_day_temp", value: temp }),
-        });
-        if (resp.ok) return true;
-      } catch (_) {}
-    }
+    const wsOrHttp = await this._sendControl({ action: "set_room_day_temp", value: temp });
+    if (wsOrHttp === true) return true;
     const cmd = buildWriteParamCmd(32, Math.round(temp * 10));
     const raw = await this.adapter.sendHexCmd(cmd);
     return raw && (raw[2] === 6 || raw[2] === 21);
   }
 
   async setRoomNightTemp(temp) {
-    if (this.adapter && this.adapter.name === "http" && this.adapter.baseUrl.includes("/api/ecoal")) {
-      try {
-        const resp = await fetch(`${this.adapter.baseUrl}/control`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ action: "set_room_night_temp", value: temp }),
-        });
-        if (resp.ok) return true;
-      } catch (_) {}
-    }
+    const wsOrHttp = await this._sendControl({ action: "set_room_night_temp", value: temp });
+    if (wsOrHttp === true) return true;
     const cmd = buildWriteParamCmd(33, Math.round(temp * 10));
     const raw = await this.adapter.sendHexCmd(cmd);
     return raw && (raw[2] === 6 || raw[2] === 21);
@@ -399,16 +475,8 @@ export class EcoalClient {
   }
 
   async setMixerMode(mode) {
-    if (this.adapter && this.adapter.name === "http" && this.adapter.baseUrl.includes("/api/ecoal")) {
-      try {
-        const resp = await fetch(`${this.adapter.baseUrl}/control`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ action: "set_mixer_mode", value: parseInt(mode, 10) }),
-        });
-        if (resp.ok) return true;
-      } catch (_) {}
-    }
+    const wsOrHttp = await this._sendControl({ action: "set_mixer_mode", value: parseInt(mode, 10) });
+    if (wsOrHttp === true) return true;
     const cmd = buildWriteParamCmd(19, parseInt(mode, 10));
     const raw = await this.adapter.sendHexCmd(cmd);
     return raw && (raw[2] === 6 || raw[2] === 21);
@@ -421,90 +489,42 @@ export class EcoalClient {
   }
 
   async startLegionella(duration = 30) {
-    if (this.adapter && this.adapter.name === "http" && this.adapter.baseUrl.includes("/api/ecoal")) {
-      try {
-        const resp = await fetch(`${this.adapter.baseUrl}/control`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ action: "start_legionella", duration }),
-        });
-        if (resp.ok) return true;
-      } catch (_) {}
-    }
+    const wsOrHttp = await this._sendControl({ action: "start_legionella", duration });
+    if (wsOrHttp !== null) return wsOrHttp;
     const ok1 = await this.setTargetBoilerTemp(65);
     const ok2 = await this.setTargetDhwTemp(60);
     return ok1 && ok2;
   }
 
   async stopLegionella() {
-    if (this.adapter && this.adapter.name === "http" && this.adapter.baseUrl.includes("/api/ecoal")) {
-      try {
-        const resp = await fetch(`${this.adapter.baseUrl}/control`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ action: "stop_legionella" }),
-        });
-        if (resp.ok) return true;
-      } catch (_) {}
-    }
+    const wsOrHttp = await this._sendControl({ action: "stop_legionella" });
+    if (wsOrHttp !== null) return wsOrHttp;
     return true;
   }
 
   async extinguishFurnace() {
-    if (this.adapter && this.adapter.name === "http" && this.adapter.baseUrl.includes("/api/ecoal")) {
-      try {
-        const resp = await fetch(`${this.adapter.baseUrl}/control`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ action: "extinguish" }),
-        });
-        if (resp.ok) return true;
-      } catch (_) {}
-    }
+    const wsOrHttp = await this._sendControl({ action: "extinguish" });
+    if (wsOrHttp !== null) return wsOrHttp;
     return await this.setAutoMode(false);
   }
 
   async recordCleaning() {
-    if (this.adapter && this.adapter.name === "http" && this.adapter.baseUrl.includes("/api/ecoal")) {
-      try {
-        const resp = await fetch(`${this.adapter.baseUrl}/control`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ action: "record_cleaning" }),
-        });
-        if (resp.ok) return true;
-      } catch (_) {}
-    }
+    const wsOrHttp = await this._sendControl({ action: "record_cleaning" });
+    if (wsOrHttp !== null) return wsOrHttp;
     return true;
   }
 
   async setCleaningDate(dateStr, coalKg = null) {
-    if (this.adapter && this.adapter.name === "http" && this.adapter.baseUrl.includes("/api/ecoal")) {
-      try {
-        const payload = { action: "set_cleaning_date", last_cleaned_at: dateStr };
-        if (coalKg != null) payload.coal_burned_kg = parseFloat(coalKg);
-        const resp = await fetch(`${this.adapter.baseUrl}/control`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload),
-        });
-        if (resp.ok) return true;
-      } catch (_) {}
-    }
+    const payload = { action: "set_cleaning_date", last_cleaned_at: dateStr };
+    if (coalKg != null) payload.coal_burned_kg = parseFloat(coalKg);
+    const wsOrHttp = await this._sendControl(payload);
+    if (wsOrHttp !== null) return wsOrHttp;
     return true;
   }
 
   async setLegionellaDate(dateStr) {
-    if (this.adapter && this.adapter.name === "http" && this.adapter.baseUrl.includes("/api/ecoal")) {
-      try {
-        const resp = await fetch(`${this.adapter.baseUrl}/control`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ action: "set_legionella_date", last_run: dateStr }),
-        });
-        if (resp.ok) return true;
-      } catch (_) {}
-    }
+    const wsOrHttp = await this._sendControl({ action: "set_legionella_date", last_run: dateStr });
+    if (wsOrHttp !== null) return wsOrHttp;
     return true;
   }
 
@@ -515,16 +535,8 @@ export class EcoalClient {
   }
 
   async syncClock() {
-    if (this.adapter && this.adapter.name === "http" && this.adapter.baseUrl.includes("/api/ecoal")) {
-      try {
-        const resp = await fetch(`${this.adapter.baseUrl}/control`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ action: "sync_clock" }),
-        });
-        if (resp.ok) return true;
-      } catch (_) {}
-    }
+    const wsOrHttp = await this._sendControl({ action: "sync_clock" });
+    if (wsOrHttp === true) return true;
     const cmd = buildSyncClockCmd();
     const raw = await this.adapter.sendHexCmd(cmd);
     return raw && (raw[2] === 6 || raw[2] === 21);
@@ -546,16 +558,13 @@ export class EcoalClient {
   }
 
   async forceScheduleMode(scheduleId = 24, lowered = true, hours = 2) {
-    if (this.adapter && this.adapter.name === "http" && this.adapter.baseUrl.includes("/api/ecoal")) {
-      try {
-        const resp = await fetch(`${this.adapter.baseUrl}/control`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ action: "force_schedule_mode", schedule_id: scheduleId, lowered, hours }),
-        });
-        if (resp.ok) return true;
-      } catch (_) {}
-    }
+    const wsOrHttp = await this._sendControl({
+      action: "force_schedule_mode",
+      schedule_id: scheduleId,
+      lowered,
+      hours,
+    });
+    if (wsOrHttp === true) return true;
     const prog = await this.getWeeklyProgram(scheduleId);
     if (!prog || prog.length !== 7) return false;
     const now = new Date();

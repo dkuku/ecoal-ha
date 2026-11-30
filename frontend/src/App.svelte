@@ -10,7 +10,11 @@
     HttpTransportAdapter,
     MockTransportAdapter,
     SerialTransportAdapter,
+    WebSocketTransportAdapter,
   } from '@ecoal/adapter.js';
+
+  let { hass = null, onRegisterHassUpdater = null } = $props();
+  let wsAdapter = null;
 
   const ALARM_DESCRIPTIONS = {
     1: 'Błąd czujnika temperatury kotła (CO)',
@@ -47,6 +51,17 @@
   });
 
   onMount(() => {
+    if (onRegisterHassUpdater) {
+      onRegisterHassUpdater((newHass) => {
+        hass = newHass;
+        if (wsAdapter) {
+          wsAdapter.setHass(newHass);
+        } else if (selectedTransport === 'auto' && newHass) {
+          setupTransport('auto');
+          fetchStatus();
+        }
+      });
+    }
     setupTransport();
     fetchStatus();
     pollTimer = setInterval(fetchStatus, 3000);
@@ -63,15 +78,23 @@
     selectedTransport = transportType;
 
     if (transportType === 'mock' || urlParams.get('mock') === '1') {
+      wsAdapter = null;
       client.setAdapter(new MockTransportAdapter());
       connLabel = 'Symulator Mock';
     } else if (transportType === 'serial') {
+      wsAdapter = null;
       client.setAdapter(new SerialTransportAdapter());
       connLabel = 'Web Serial API';
     } else if (transportType === 'direct' && customHost) {
+      wsAdapter = null;
       client.setAdapter(new HttpTransportAdapter(customHost.startsWith('http') ? customHost : `http://${customHost}`));
       connLabel = `Bezpośredni: ${customHost}`;
+    } else if (hass) {
+      wsAdapter = new WebSocketTransportAdapter(hass);
+      client.setAdapter(wsAdapter);
+      connLabel = 'Home Assistant WebSocket';
     } else {
+      wsAdapter = null;
       // Auto-detect: if in Home Assistant or direct port
       if (
         window.location.pathname.includes('/ecoal') ||
